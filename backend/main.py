@@ -2,14 +2,17 @@
 API principal para la demo de LangSmith con Gemini.
 Soporta modo "gemini" (modelo real) y modo "mock" (respuestas simuladas).
 Integra LangSmith Hub para manejo de prompts con prioridad sobre el frontend.
+Sirve el frontend estatico desde la raiz (un solo servicio = un solo tunnel ngrok).
 """
 
 import os
 import random
 import asyncio
+from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.prompts import ChatPromptTemplate
@@ -23,7 +26,7 @@ app = FastAPI(
     version="1.0.0",
 )
 
-# CORS para permitir el frontend
+# CORS para permitir requests desde cualquier origen
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -31,6 +34,10 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Ruta al frontend estatico (en Docker se copia a /app/frontend)
+FRONTEND_DIR = Path(os.getenv("FRONTEND_DIR", str(Path(__file__).parent.parent / "frontend")))
+
 
 # Modelo de request/response
 class ChatRequest(BaseModel):
@@ -73,7 +80,7 @@ def get_hub_prompt() -> str | None:
     """
     if not HUB_PROMPT_NAME:
         return None
-    
+
     try:
         client = Client()
         prompt = client.pull_prompt(HUB_PROMPT_NAME)
@@ -98,18 +105,18 @@ def resolve_system_prompt(frontend_prompt: str | None) -> tuple[str, str]:
     1. LangSmith Hub (maxima prioridad - control remoto)
     2. Frontend (lo que envia el usuario desde la UI)
     3. Default (fallback hardcodeado)
-    
+
     Retorna (prompt, source) donde source indica de donde vino.
     """
     # Prioridad 1: LangSmith Hub
     hub_prompt = get_hub_prompt()
     if hub_prompt:
         return hub_prompt, "hub"
-    
+
     # Prioridad 2: Frontend
     if frontend_prompt:
         return frontend_prompt, "frontend"
-    
+
     # Prioridad 3: Default
     return DEFAULT_SYSTEM_PROMPT, "default"
 
@@ -117,11 +124,8 @@ def resolve_system_prompt(frontend_prompt: str | None) -> tuple[str, str]:
 @traceable(name="generar_respuesta_mock")
 async def generate_mock_response(message: str, system_prompt: str) -> str:
     """Genera una respuesta mockeada con delay aleatorio para simular latencia real."""
-    # Delay random entre 0.5 y 2 segundos
     delay = random.uniform(0.5, 2.0)
     await asyncio.sleep(delay)
-    
-    # Seleccionar respuesta aleatoria
     response = random.choice(MOCK_RESPONSES)
     return response
 
@@ -135,36 +139,35 @@ async def generate_gemini_response(message: str, system_prompt: str) -> str:
             status_code=500,
             detail="GOOGLE_API_KEY no configurada. Obtene una gratis en https://aistudio.google.com/app/apikey"
         )
-    
+
     # Configurar el modelo Gemini
     llm = ChatGoogleGenerativeAI(
         model="gemini-2.5-flash",
         google_api_key=api_key,
         temperature=0.7,
     )
-    
+
     # Crear el prompt template con el system prompt dinamico
     prompt = ChatPromptTemplate.from_messages([
         ("system", "{system_prompt}"),
         ("human", "{message}"),
     ])
-    
+
     # Crear y ejecutar la chain
     chain = prompt | llm
     result = await chain.ainvoke({"message": message, "system_prompt": system_prompt})
-    
+
     return result.content
 
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest):
     """Endpoint principal de chat. Usa Gemini o mock segun configuracion."""
-    # Determinar el modo
     mode = request.mode or os.getenv("MODE", "mock")
-    
+
     # Resolver el system prompt (Hub tiene prioridad)
     system_prompt, prompt_source = resolve_system_prompt(request.system_prompt)
-    
+
     if mode == "gemini":
         response = await generate_gemini_response(request.message, system_prompt)
         model = "gemini-2.5-flash"
@@ -173,7 +176,7 @@ async def chat(request: ChatRequest):
         model = "mock-model"
     else:
         raise HTTPException(status_code=400, detail=f"Modo '{mode}' no soportado. Usa 'gemini' o 'mock'.")
-    
+
     return ChatResponse(
         response=response,
         mode=mode,
@@ -195,11 +198,18 @@ async def health():
     }
 
 
+# --- Servir frontend estatico ---
+# Esto va al final para que las rutas de la API tengan prioridad
+
 @app.get("/")
-async def root():
-    """Redireccion a la documentacion."""
+async def serve_frontend():
+    """Sirve el index.html del frontend."""
+    index_path = FRONTEND_DIR / "index.html"
+    if index_path.exists():
+        return FileResponse(str(index_path))
     return {
         "message": "Demo LangSmith - ITTI Academy",
         "docs": "/docs",
         "health": "/health",
+        "nota": "Frontend no encontrado. Verifica que FRONTEND_DIR apunte correctamente.",
     }

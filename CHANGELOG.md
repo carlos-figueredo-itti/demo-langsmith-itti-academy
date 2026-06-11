@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-06-11
+
+### Soporte ngrok (un solo tunnel)
+- **Backend sirve frontend**: FastAPI ahora sirve el index.html en la ruta raiz
+- **API_URL dinamica**: El frontend usa `window.location.origin` en vez de localhost hardcodeado
+- **Docker Compose simplificado**: Un solo servicio en puerto 8000 (backend + frontend)
+- **Variable FRONTEND_DIR**: Configurable via .env para apuntar al directorio del frontend
+- **README actualizado**: Instrucciones de ngrok para publicar la demo gratis
+- **Motivo**: Permitir exponer la demo con un solo tunnel de ngrok para que los alumnos accedan
+
 ## 2026-06-08
 
 ### Dockerizacion del proyecto

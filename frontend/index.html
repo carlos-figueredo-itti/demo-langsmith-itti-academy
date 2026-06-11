@@ -157,15 +157,15 @@
                 </button>
             </form>
             <p class="text-xs text-gray-400 mt-2 text-center">
-                API URL: <span id="api-url" class="font-mono">http://localhost:8000</span> | 
+                API URL: <span id="api-url" class="font-mono">(auto-detectada)</span> | 
                 Modo: <span id="current-mode" class="font-semibold">mock</span>
             </p>
         </div>
     </main>
 
     <script>
-        // Configuracion
-        const API_URL = 'http://localhost:8000';
+        // Configuracion - usa URL relativa para funcionar con ngrok/tunnel sin cambios
+        const API_URL = window.location.origin;
         let currentMode = 'mock';
 
         // Presets de system prompt
