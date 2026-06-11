@@ -1,6 +1,7 @@
 """
 API principal para la demo de LangSmith con Gemini.
 Soporta modo "gemini" (modelo real) y modo "mock" (respuestas simuladas).
+Integra LangSmith Hub para manejo de prompts con prioridad sobre el frontend.
 """
 
 import os
@@ -12,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.prompts import ChatPromptTemplate
-from langsmith import traceable
+from langsmith import traceable, Client
 
 load_dotenv()
 
@@ -35,11 +36,14 @@ app.add_middleware(
 class ChatRequest(BaseModel):
     message: str
     mode: str = None  # "gemini" o "mock", si no se envia usa el .env
+    system_prompt: str = None  # Prompt del sistema personalizable en tiempo real
 
 class ChatResponse(BaseModel):
     response: str
     mode: str
     model: str
+    system_prompt: str
+    prompt_source: str  # "hub", "frontend" o "default"
 
 
 # Respuestas mockeadas para simular sin gastar tokens
@@ -54,8 +58,64 @@ MOCK_RESPONSES = [
 ]
 
 
+# Prompt del sistema por defecto
+DEFAULT_SYSTEM_PROMPT = "Sos un asistente de IA amigable y util. Responde en espanol de forma clara y concisa."
+
+# Nombre del prompt en LangSmith Hub (configurable via .env)
+HUB_PROMPT_NAME = os.getenv("LANGSMITH_HUB_PROMPT", "")
+
+
+@traceable(name="obtener_prompt_hub")
+def get_hub_prompt() -> str | None:
+    """
+    Intenta obtener el system prompt desde LangSmith Hub.
+    Retorna None si no esta configurado o falla.
+    """
+    if not HUB_PROMPT_NAME:
+        return None
+    
+    try:
+        client = Client()
+        prompt = client.pull_prompt(HUB_PROMPT_NAME)
+        # Extraer el contenido del system message del prompt
+        messages = prompt.invoke({}).to_messages()
+        for msg in messages:
+            if msg.type == "system":
+                return msg.content
+        # Si no tiene system message, usar el primer mensaje como system
+        if messages:
+            return messages[0].content
+        return None
+    except Exception as e:
+        print(f"[WARN] No se pudo obtener prompt de Hub ({HUB_PROMPT_NAME}): {e}")
+        return None
+
+
+@traceable(name="resolver_system_prompt")
+def resolve_system_prompt(frontend_prompt: str | None) -> tuple[str, str]:
+    """
+    Resuelve el system prompt con la siguiente prioridad:
+    1. LangSmith Hub (maxima prioridad - control remoto)
+    2. Frontend (lo que envia el usuario desde la UI)
+    3. Default (fallback hardcodeado)
+    
+    Retorna (prompt, source) donde source indica de donde vino.
+    """
+    # Prioridad 1: LangSmith Hub
+    hub_prompt = get_hub_prompt()
+    if hub_prompt:
+        return hub_prompt, "hub"
+    
+    # Prioridad 2: Frontend
+    if frontend_prompt:
+        return frontend_prompt, "frontend"
+    
+    # Prioridad 3: Default
+    return DEFAULT_SYSTEM_PROMPT, "default"
+
+
 @traceable(name="generar_respuesta_mock")
-async def generate_mock_response(message: str) -> str:
+async def generate_mock_response(message: str, system_prompt: str) -> str:
     """Genera una respuesta mockeada con delay aleatorio para simular latencia real."""
     # Delay random entre 0.5 y 2 segundos
     delay = random.uniform(0.5, 2.0)
@@ -67,8 +127,8 @@ async def generate_mock_response(message: str) -> str:
 
 
 @traceable(name="generar_respuesta_gemini")
-async def generate_gemini_response(message: str) -> str:
-    """Genera una respuesta usando Gemini 1.5 Flash via LangChain."""
+async def generate_gemini_response(message: str, system_prompt: str) -> str:
+    """Genera una respuesta usando Gemini 2.5 Flash via LangChain."""
     api_key = os.getenv("GOOGLE_API_KEY")
     if not api_key or api_key == "tu-api-key-de-gemini":
         raise HTTPException(
@@ -83,15 +143,15 @@ async def generate_gemini_response(message: str) -> str:
         temperature=0.7,
     )
     
-    # Crear el prompt template
+    # Crear el prompt template con el system prompt dinamico
     prompt = ChatPromptTemplate.from_messages([
-        ("system", "Sos un asistente de IA amigable y util. Responde en espanol de forma clara y concisa."),
+        ("system", "{system_prompt}"),
         ("human", "{message}"),
     ])
     
     # Crear y ejecutar la chain
     chain = prompt | llm
-    result = await chain.ainvoke({"message": message})
+    result = await chain.ainvoke({"message": message, "system_prompt": system_prompt})
     
     return result.content
 
@@ -102,16 +162,25 @@ async def chat(request: ChatRequest):
     # Determinar el modo
     mode = request.mode or os.getenv("MODE", "mock")
     
+    # Resolver el system prompt (Hub tiene prioridad)
+    system_prompt, prompt_source = resolve_system_prompt(request.system_prompt)
+    
     if mode == "gemini":
-        response = await generate_gemini_response(request.message)
+        response = await generate_gemini_response(request.message, system_prompt)
         model = "gemini-2.5-flash"
     elif mode == "mock":
-        response = await generate_mock_response(request.message)
+        response = await generate_mock_response(request.message, system_prompt)
         model = "mock-model"
     else:
         raise HTTPException(status_code=400, detail=f"Modo '{mode}' no soportado. Usa 'gemini' o 'mock'.")
     
-    return ChatResponse(response=response, mode=mode, model=model)
+    return ChatResponse(
+        response=response,
+        mode=mode,
+        model=model,
+        system_prompt=system_prompt,
+        prompt_source=prompt_source,
+    )
 
 
 @app.get("/health")
@@ -122,6 +191,7 @@ async def health():
         "mode": os.getenv("MODE", "mock"),
         "langsmith_enabled": os.getenv("LANGCHAIN_TRACING_V2", "false") == "true",
         "langsmith_project": os.getenv("LANGCHAIN_PROJECT", "default"),
+        "hub_prompt": HUB_PROMPT_NAME or "(no configurado)",
     }
 
 
